@@ -99,6 +99,8 @@ class Dirs(BaseDirs):
         Optimization results of the Monte Carlo experiment (``s02optimize``).
     evaluate
         Evaluation outputs (``s03evaluate``).
+    misc
+        Miscellaneous analysis outputs (``s05misc``).
 
     Raises
     ------
@@ -111,6 +113,7 @@ class Dirs(BaseDirs):
     dist: Distribution = dc.field(default_factory=Distribution)
     optimize: Path = Path('03.optimize')
     evaluate: Path = Path('04.evaluate')
+    misc: Path = Path('04.evaluate/misc')
 
     def __post_init__(self):
         self.root = self.root.resolve()

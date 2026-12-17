@@ -113,7 +113,7 @@ class App(cyclopts.App):
         sort_key: Any = None,
         name_transform: Callable[[str], str] | None = None,
         **kwargs: Any,
-    ):  # ty:ignore[invalid-method-override]
+    ):  # ty:ignore[incompatible-method-override]
         """
         Register a command; see ``cyclopts.App.command``.
 

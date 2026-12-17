@@ -2,14 +2,14 @@
 
 import dataclasses as dc
 import enum
-import functools
-from typing import ClassVar, Literal
+from typing import Literal
 
 import polars as pl
+import polars.selectors as cs
 from cyclopts.config import Toml
 
 from cpm.dirs import Dirs  # ruff: ignore[typing-only-first-party-import]
-from cpm.optimizer import OPTIMIZERS_ORDER
+from cpm.optimizer import OPTIMIZERS
 from cpm.utils import App
 
 
@@ -31,41 +31,10 @@ class Command:
     ----------
     dirs
         Directory layout of the analysis.
-
-    Attributes
-    ----------
-    OUTPUT
-        Name of the command-specific output subdirectory under
-        ``dirs.evaluate``. Empty if the command does not use ``output``.
     """
 
     _: dc.KW_ONLY
     dirs: Dirs
-
-    OUTPUT: ClassVar[str] = ''
-
-    @functools.cached_property
-    def output(self):
-        """
-        Command-specific output directory, created if missing.
-
-        Returns
-        -------
-        pathlib.Path
-            ``dirs.evaluate / OUTPUT``.
-
-        Raises
-        ------
-        ValueError
-            If ``OUTPUT`` is not set.
-        """
-        if not self.OUTPUT:
-            raise ValueError
-
-        output = self.dirs.evaluate / self.OUTPUT
-        output.mkdir(exist_ok=True)
-
-        return output
 
     def _scan(self, name: Literal['models', 'error']):
         """
@@ -85,6 +54,15 @@ class Command:
         """
         n = {'models': '01.models', 'error': '02.error'}[name]
         return pl.scan_parquet(self.dirs.evaluate / f'{n}.parquet')
+
+
+OPTIMIZERS_ORDER = {x: i for i, x in enumerate(OPTIMIZERS)}
+SORT_BY = (
+    cs.by_name('dataset.resolution', require_all=False),
+    cs.by_name('dataset.beta', require_all=False).replace_strict({'50%': 0, '10%': 1}),
+    pl.col('optimizer').replace_strict(OPTIMIZERS_ORDER, default=float('inf')),
+    'optimizer',
+)
 
 
 def typst_table(table: pl.DataFrame):
@@ -108,17 +86,9 @@ def typst_table(table: pl.DataFrame):
     """
     return (
         table
-        .sort(
-            [
-                'dataset.resolution',
-                'dataset.beta',
-                pl.col('optimizer').replace_strict(OPTIMIZERS_ORDER),
-            ],
-            descending=[False, True, False],
-        )
+        .sort(SORT_BY)
         .with_columns(
-            pl.col('optimizer').replace({'Reference': 'Reference Model'}),
-            pl.col('dataset.beta').replace_strict({
+            cs.by_name('dataset.beta').replace_strict({
                 '10%': '$beta_0.1$',
                 '50%': '$beta_0.5$',
             }),
@@ -126,7 +96,6 @@ def typst_table(table: pl.DataFrame):
         .with_columns(pl.format('[{}]', pl.all().fill_null('--')))
         .with_columns(pl.lit(None).alias('none'))
         .write_csv()
-        .replace('"[""***""]"', '"***"')
     )
 
 

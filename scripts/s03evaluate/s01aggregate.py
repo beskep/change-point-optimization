@@ -9,10 +9,9 @@ import polars.selectors as cs
 import seaborn as sns
 import structlog
 
-import cpm.optimizer as co
 from cpm import evaluate
 from cpm.dirs import Dirs  # ruff: ignore[typing-only-first-party-import]
-from cpm.evaluate import app
+from cpm.evaluate import OPTIMIZERS_ORDER, app
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -50,9 +49,12 @@ class Preprocess:
             raise FileNotFoundError(src)
 
         models = {
+            'GridRefine0.05': 'Benchmark',
+            'GridRefineDD0.05': 'Benchmark(DD)',
+            'ReferenceDD': 'Reference(DD)',
             'IMT0.25': 'IMT',
-            'IMT+HuberT+HuberT': 'IMT(Huber)',
-            'GridSearch0.25': 'GS(0.25)',
+            'IMT_HuberT_HuberT': 'IMT(Huber)',
+            'GridSearch0.25': 'GS0.25',
             'GridSearch0.15': 'GS',
             'SegmentedRegression': 'SR',
             'MultiStartTRRLinear': 'TRR(MS)',
@@ -70,18 +72,24 @@ class Preprocess:
                     pl.col('optimizer').str.replace_many(models),
                     pl.col('params.linear_model').replace({'OLS': None}),
                     pl.col('params.object').replace({'SSE': None}),
-                    separator='+',
+                    pl
+                    .col('params.multi_start')
+                    .cast(pl.String)
+                    .str.zfill(3)
+                    .replace({'SSE': None}),
+                    separator='_',
                     ignore_nulls=True,
                 )
                 .str.replace_many(models)
                 .alias('optimizer'),
             )
             .sort(
-                pl.col('optimizer').replace_strict(co.OPTIMIZERS_ORDER, default=None),
+                pl.col('optimizer').replace_strict(OPTIMIZERS_ORDER, default=None),
                 'optimizer',
                 'dataset.resolution',
                 'dataset.beta',
                 'dataset.repeat',
+                nulls_last=True,
             )
             .with_row_index()
             .collect()
@@ -152,7 +160,11 @@ class Preprocess:
             .write_excel(output / '01.models.failed.xlsx')
         )
 
-        return models, error
+        return {
+            'optimizers': models['optimizer'].unique(maintain_order=True).to_list(),
+            'models': models,
+            'error': error,
+        }
 
 
 @app.command
@@ -160,7 +172,6 @@ class Preprocess:
 class Inspect(evaluate.Command):
     """Plot bar charts of the metrics and errors by optimizer and condition."""
 
-    OUTPUT: ClassVar[str] = '03.inspect'
     KWARGS: ClassVar[dict[str, object]] = {
         'y': 'optimizer',
         'col': 'condition',
@@ -198,13 +209,14 @@ class Inspect(evaluate.Command):
         logger.info('variables=%s', variables)
 
         d = data.filter(pl.col('variable').is_in(variables))
+        self.dirs.evaluate.joinpath('inspect').mkdir(exist_ok=True)
 
         (
             sns
             .catplot(d, x='value', kind='bar', row='variable', **self.KWARGS, **kwargs)
             .set_axis_labels('', '')
             .set_titles(row_template='{row_name}', col_template='{col_name}')
-            .savefig(self.output / f'{name}.png')
+            .savefig(self.dirs.evaluate / f'inspect/{name}.png')
         )
         plt.close('all')
 

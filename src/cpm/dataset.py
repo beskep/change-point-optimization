@@ -9,7 +9,8 @@ five-parameter (5P) change-point model
 where the change-points (T_h, T_c) are drawn from a bivariate normal
 distribution, the baseline energy use E_b from a contaminated log-normal
 distribution, and the slopes (beta_h, beta_c) are fixed percentiles of the
-slopes of the measured CPM models.
+slopes of the measured CPM models. The energy use is always generated daily;
+monthly datasets are the monthly means of the daily values.
 """
 
 import dataclasses as dc
@@ -30,6 +31,89 @@ if TYPE_CHECKING:
 
 type Resolution = Literal['d', 'mo']  # temporal resolution of a dataset
 type Beta = Literal['10%', '50%']  # percentile of the slope
+
+DATASET_KEYS = (
+    'dataset.resolution',
+    'dataset.beta',
+    'dataset.station',
+    'dataset.year',
+    'repeat',
+)
+"""Columns identifying one synthetic dataset in the result tables."""
+
+
+def heating_cooling_energy(
+    temperature: np.ndarray,
+    *,
+    t_h: float,
+    t_c: float,
+    beta_h: float,
+    beta_c: float,
+):
+    """
+    Heating and cooling energy of a 5P CPM.
+
+    Parameters
+    ----------
+    temperature
+        Outdoor temperature [°C].
+    t_h, t_c
+        Heating and cooling change-points [°C].
+    beta_h, beta_c
+        Heating and cooling slopes.
+
+    Returns
+    -------
+    heating, cooling : numpy.ndarray
+        ``beta_h * max(0, t_h - T)`` and ``beta_c * max(0, T - t_c)``, same
+        shape as ``temperature``.
+    """
+    return (
+        beta_h * np.maximum(0, t_h - temperature),
+        beta_c * np.maximum(0, temperature - t_c),
+    )
+
+
+def _as_expr(value: pl.Expr | float):
+    return value if isinstance(value, pl.Expr) else pl.lit(value)
+
+
+def energy_expr(
+    mode: Literal['h', 'c'],
+    *,
+    beta: pl.Expr | float,
+    change_point: pl.Expr | float,
+    temperature: pl.Expr | str = 'temperature',
+):
+    """
+    Polars expression of the heating or cooling energy of each row.
+
+    Same formula as ``heating_cooling_energy``, for use in data frames.
+
+    Parameters
+    ----------
+    mode
+        Heating (``'h'``) or cooling (``'c'``).
+    beta
+        Slope; a column expression or a constant.
+    change_point
+        Change-point [°C]; a column expression or a constant.
+    temperature
+        Temperature column (name or expression).
+
+    Returns
+    -------
+    polars.Expr
+        ``beta * max(0, cp - T)`` for heating and ``beta * max(0, T - cp)``
+        for cooling, named ``E_h`` or ``E_c``.
+    """
+    t = pl.col(temperature) if isinstance(temperature, str) else temperature
+    delta = _as_expr(change_point) - t
+
+    if mode == 'c':
+        delta = -delta
+
+    return (_as_expr(beta) * pl.max_horizontal(0, delta)).alias(f'E_{mode}')
 
 
 @dc.dataclass(frozen=True)
@@ -240,24 +324,25 @@ class ChangePointsGenerator:
 @dc.dataclass
 class _SampledParams:
     """
-    Sampled inputs of one synthetic dataset, before the slopes are applied.
+    Sampled daily inputs of one synthetic dataset, before the slopes are applied.
 
     Parameters
     ----------
+    date
+        Date of each day.
     temperature
-        Outdoor temperature [°C] at the dataset resolution.
+        Daily mean outdoor temperature [°C].
     baseline
-        Baseline energy use at the dataset resolution.
+        Daily baseline energy use.
     t_h, t_c
         Reference heating and cooling change-points [°C].
     station
         Weather station ID.
     year
         Year of the data.
-    resolution
-        Temporal resolution.
     """
 
+    date: np.ndarray
     temperature: np.ndarray
     baseline: np.ndarray
     t_h: float
@@ -265,27 +350,6 @@ class _SampledParams:
 
     station: int
     year: int
-    resolution: Resolution
-
-    def energy(self, beta_h: float, beta_c: float):
-        """
-        Compute the energy use of the 5P CPM.
-
-        Parameters
-        ----------
-        beta_h, beta_c
-            Heating and cooling slopes.
-
-        Returns
-        -------
-        numpy.ndarray
-            Energy use, same shape as ``temperature``.
-        """
-        return (
-            self.baseline
-            + beta_h * np.maximum(0, self.t_h - self.temperature)
-            + beta_c * np.maximum(0, self.temperature - self.t_c)
-        )
 
 
 @dc.dataclass(frozen=True)
@@ -299,8 +363,10 @@ class Dataset:
         Outdoor temperature [°C] (independent variable).
     baseline
         Sampled baseline energy use of each observation.
+    heating, cooling
+        Heating and cooling energy use of each observation.
     energy
-        Energy use (dependent variable).
+        Energy use (dependent variable), ``baseline + heating + cooling``.
     expected_baseline
         Expected value of the baseline energy use distribution.
     t_h, t_c
@@ -317,10 +383,18 @@ class Dataset:
         Temporal resolution.
     repeat
         Index of the Monte Carlo repetition.
+    daily_temperature
+        Daily outdoor temperature [°C] of a monthly dataset, for degree-day
+        predictors; None for daily datasets.
+    daily_group
+        Index of the observation (month) of each day in
+        ``daily_temperature``; None for daily datasets.
     """
 
     temperature: np.ndarray
     baseline: np.ndarray
+    heating: np.ndarray
+    cooling: np.ndarray
     energy: np.ndarray
 
     expected_baseline: float
@@ -336,13 +410,17 @@ class Dataset:
     resolution: Resolution
     repeat: int
 
+    daily_temperature: np.ndarray | None = None
+    daily_group: np.ndarray | None = None
+
     def stats(self):
         """
         Yield the scalar fields as flat (name, value) pairs.
 
         Reference parameters are named ``<name>.true`` and dataset descriptors
         ``dataset.<name>``; the number of observations is yielded as
-        ``dataset.count``. Array fields are skipped.
+        ``dataset.count``. Array fields (and the daily fields of daily
+        datasets, which are None) are skipped.
 
         Yields
         ------
@@ -350,7 +428,8 @@ class Dataset:
         value : object
         """
         for f in dc.fields(self):
-            if f.type is np.ndarray:
+            value = getattr(self, f.name)
+            if value is None or isinstance(value, np.ndarray):
                 continue
 
             if f.name in {'t_h', 't_c', 'beta_h', 'beta_c'}:
@@ -360,9 +439,52 @@ class Dataset:
             else:
                 name = f.name
 
-            yield name, getattr(self, f.name)
+            yield name, value
 
         yield 'dataset.count', self.temperature.size
+
+    def keys(self):
+        """
+        Values of ``DATASET_KEYS`` identifying this dataset.
+
+        Returns
+        -------
+        dict[str, object]
+        """
+        return {
+            'dataset.resolution': self.resolution,
+            'dataset.beta': self.beta,
+            'dataset.station': self.station,
+            'dataset.year': self.year,
+            'repeat': self.repeat,
+        }
+
+    def components(self):
+        """
+        Annual sums of the energy components of the dataset.
+
+        The baseline is the sampled baseline energy use (with noise); heating
+        and cooling follow from the reference parameters and daily temperature.
+        For monthly datasets the sums are over the 12 monthly mean values, as
+        in the optimizers.
+
+        Returns
+        -------
+        dict[str, float]
+            ``E_b``, ``E_h``, ``E_c``, ``E`` (sum of the energy use) and the
+            reference parameters (``t_h.true``, ``t_c.true``, ``beta_h.true``,
+            ``beta_c.true``).
+        """
+        return {
+            'E_b': float(self.baseline.sum()),
+            'E_h': float(self.heating.sum()),
+            'E_c': float(self.cooling.sum()),
+            'E': float(self.energy.sum()),
+            't_h.true': self.t_h,
+            't_c.true': self.t_c,
+            'beta_h.true': self.beta_h,
+            'beta_c.true': self.beta_c,
+        }
 
 
 @dc.dataclass(frozen=True)
@@ -590,10 +712,10 @@ class Generator:
 
     def sample_params(self, station: int, year: int):
         """
-        Sample the change-points and baseline energy use for one station-year.
+        Sample the change-points and daily baseline energy use for one station-year.
 
-        The baseline energy use is always sampled daily; for monthly resolution,
-        temperature and baseline energy use are then averaged by month.
+        Inputs are always daily; ``sample_dataset`` aggregates them for
+        monthly resolution.
 
         Parameters
         ----------
@@ -611,33 +733,24 @@ class Generator:
         temperature = self._temperature(station, year, 'd')
         baseline = self.sample_baseline(size=temperature.height)
 
-        if self.resolution == 'd':
-            t = temperature['temperature'].to_numpy()
-            b = baseline
-        else:
-            # sampled daily, then averaged by month
-            df = (
-                temperature
-                .with_columns(baseline=baseline)
-                .group_by_dynamic('date', every='1mo')
-                .agg(pl.mean('temperature', 'baseline'))
-            )
-            t = df['temperature'].to_numpy()
-            b = df['baseline'].to_numpy()
-
         return _SampledParams(
-            temperature=t,
-            baseline=b,
+            date=temperature['date'].to_numpy(),
+            temperature=temperature['temperature'].to_numpy(),
+            baseline=baseline,
             t_h=th,
             t_c=tc,
             station=station,
             year=year,
-            resolution=self.resolution,
         )
 
     def sample_dataset(self, params: _SampledParams):
         """
         Apply the reference slopes to sampled inputs to build a dataset.
+
+        The energy use is computed daily. For monthly resolution, temperature
+        and every energy component are then averaged by month, so the monthly
+        energy use is the monthly mean of the daily energy use (as in metered
+        data) and not the CPM evaluated at the monthly mean temperature.
 
         Parameters
         ----------
@@ -649,11 +762,37 @@ class Generator:
         Dataset
         """
         bh, bc = self._beta(self.beta)
+        heating, cooling = heating_cooling_energy(
+            params.temperature,
+            t_h=params.t_h,
+            t_c=params.t_c,
+            beta_h=bh,
+            beta_c=bc,
+        )
+        data = {
+            'temperature': params.temperature,
+            'baseline': params.baseline,
+            'heating': heating,
+            'cooling': cooling,
+        }
+        daily = {}
+
+        if self.resolution != 'd':
+            df = pl.DataFrame({'date': params.date, **data})
+            monthly = df.group_by_dynamic('date', every='1mo').agg(pl.mean(*data))
+            data = {k: monthly[k].to_numpy() for k in data}
+
+            # month of each day, numbered in the order of ``monthly``
+            month = df['date'].dt.truncate('1mo')
+            daily = {
+                'daily_temperature': params.temperature,
+                'daily_group': (month.rank('dense') - 1).cast(pl.Int64).to_numpy(),
+            }
 
         return Dataset(
-            temperature=params.temperature,
-            baseline=params.baseline,
-            energy=params.energy(bh, bc),
+            **data,
+            **daily,
+            energy=data['baseline'] + data['heating'] + data['cooling'],
             expected_baseline=self.expected_baseline,
             t_h=params.t_h,
             t_c=params.t_c,
@@ -662,7 +801,7 @@ class Generator:
             beta_c=bc,
             station=params.station,
             year=params.year,
-            resolution=params.resolution,
+            resolution=self.resolution,
             repeat=self.repeat,
         )
 

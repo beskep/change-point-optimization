@@ -924,16 +924,31 @@ class PowerAnalysis:
     @functools.cached_property
     def temperature(self) -> dict[dataset.Resolution, pl.DataFrame]:
         """Design matrix (intercept, HDD, CDD) of each resolution."""
+        t = pl.col('temperature')
         return {
             r: dataset.TemperatureSampler.create()(
                 station=self.station, year=self.year, resolution=r
             ).select(
-                ones=pl.lit(1, dtype=pl.Float64),
-                HDD=pl.max_horizontal(0, self.change_points[0] - pl.col('temperature')),
-                CDD=pl.max_horizontal(0, pl.col('temperature') - self.change_points[1]),
+                'date',
+                pl.lit(1, dtype=pl.Float64).alias('ones'),
+                pl.max_horizontal(0, self.change_points[0] - t).alias('HDD'),
+                pl.max_horizontal(0, t - self.change_points[1]).alias('CDD'),
             )
             for r in self.resolution
         }
+
+    @functools.cached_property
+    def days_per_month(self) -> np.ndarray:
+        """Number of daily observations averaged into each month."""
+        return (
+            self
+            .temperature['d']
+            .with_columns(pl.col('date').dt.month().alias('month'))
+            .group_by('month')
+            .len()
+            .sort('month')['len']
+            .to_numpy()
+        )
 
     def _power_helper(
         self,
@@ -942,10 +957,15 @@ class PowerAnalysis:
         beta_true: tuple[float, float],
     ):
         """
-        Power for fixed change-points from the OLS standard errors.
+        Power for fixed change-points.
 
-        The noncentrality parameter is ``beta / (sigma * sqrt(C_jj))``, where ``C_jj``
-        is a diagonal element of ``(XᵀX)⁻¹``.
+        The noncentrality parameter of slope j is ``beta_j / sqrt(V_jj)``, where
+        ``V = (XᵀX)⁻¹ Xᵀ Ω X (XᵀX)⁻¹`` is the covariance of the OLS slopes and
+        ``Ω`` is the diagonal covariance of the baseline noise: ``σ²`` for daily
+        data and ``σ² / n_m`` for monthly data, where ``n_m`` is the number of
+        days averaged into month m. Daily noise is assumed independent, as in
+        ``dataset.Generator``. With unequal ``n_m`` the t-statistic is only
+        approximately noncentral-t distributed.
 
         Parameters
         ----------
@@ -967,10 +987,18 @@ class PowerAnalysis:
         dof = n - 3  # k=2 independent variables, dof=n-k-1
 
         x = temperature.select('ones', 'HDD', 'CDD').to_numpy()
+        xtx_inv = np.linalg.inv(x.T @ x)  # (XᵀX)⁻¹
 
-        # Cjj=[C00, C11, C22], diagonal elements of inv(X'X)
-        cjj = np.diag(np.linalg.inv(x.T @ x))
-        lambdas = np.array(beta_true) / (self.sigma * np.sqrt(cjj[1:]))
+        # diagonal of Ω, the noise variance of each observation
+        noise_var = (
+            np.full(n, self.sigma**2)  # daily iid
+            if resolution == 'd'
+            else self.sigma**2 / self.days_per_month  # monthly mean of n days
+        )
+
+        # Var(hat(beta)) = (XᵀX)⁻¹XᵀΩX(XᵀX)⁻¹
+        cov = xtx_inv @ (x.T * noise_var) @ x @ xtx_inv
+        lambdas = np.array(beta_true) / np.sqrt(np.diag(cov)[1:])
 
         crit = stats.t.ppf(1 - self.alpha, df=dof)
         power = 1 - stats.nct.cdf(crit, df=dof, nc=lambdas)

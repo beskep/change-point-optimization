@@ -7,9 +7,12 @@ import polars.selectors as cs
 import structlog
 
 from cpm import evaluate
-from cpm.evaluate import app
+from cpm.evaluate import SORT_BY, app
+from cpm.optimizer import DEGREE_DAY, REFERENCES
 
 logger = structlog.stdlib.get_logger()
+
+_is_reference = pl.col('optimizer').is_in(REFERENCES)
 
 
 @app.default
@@ -20,6 +23,11 @@ class Evaluate(evaluate.Command):
     def data(self):
         """
         Load the model metrics and compare them with the reference model.
+
+        Degree-day models (``cpm.optimizer.DEGREE_DAY``) are compared with
+        ``Reference(DD)``, the others with ``Reference``. Comparing a
+        degree-day model with ``Reference`` would mix the change-point error
+        with the model mismatch of the monthly-mean-temperature CPM.
 
         Returns
         -------
@@ -33,9 +41,7 @@ class Evaluate(evaluate.Command):
                 'count.lm-fit': 'n.fit',
                 'count.obj-eval': 'n.obj',
             })
-            .with_columns(
-                p=pl.col('optimizer').replace_strict({'Reference': 3}, default=5)
-            )
+            .with_columns(pl.when(_is_reference).then(3).otherwise(5).alias('p'))
             .collect()
         )
         index = [
@@ -47,21 +53,30 @@ class Evaluate(evaluate.Command):
         ]
         reference = (
             (data)
-            .filter(pl.col('optimizer') == 'Reference')
+            .filter(_is_reference)
             .select(
                 *index,
+                pl.col('optimizer').alias('reference'),
                 pl.col('sse').alias('sse.ref'),
                 pl.col('rmse').alias('rmse.ref'),
             )
         )
         return (
-            (data)
-            .join(reference, on=index, how='left', validate='m:1')
+            data
+            .with_columns(
+                pl
+                .col('optimizer')
+                .replace_strict(
+                    dict.fromkeys(DEGREE_DAY, 'Reference(DD)'), default='Reference'
+                )
+                .alias('reference')
+            )
+            .join(reference, on=[*index, 'reference'], how='left', validate='m:1')
             .with_columns(
                 (pl.col('sse') / pl.col('sse.ref')).alias('sse.rel'),
                 (pl.col('rmse') / pl.col('rmse.ref')).alias('rmse.rel'),
                 pl
-                .when(pl.col('optimizer') == 'Reference')
+                .when(_is_reference)
                 .then(pl.lit(None))
                 .otherwise(pl.col('rmse') < pl.col('rmse.ref'))
                 .alias('rmse<ref'),
@@ -89,7 +104,7 @@ class Evaluate(evaluate.Command):
             data
             .with_columns(
                 pl
-                .when(pl.col('optimizer') == 'Reference')
+                .when(_is_reference)
                 .then(pl.lit(None))
                 .otherwise(pl.col('converged').cast(pl.Float64))
                 .alias('converged')
@@ -108,19 +123,19 @@ class Evaluate(evaluate.Command):
             )
             .with_columns(
                 pl
-                .when(pl.col('optimizer') == 'Reference')
+                .when(_is_reference)
                 .then(pl.lit(None))
                 .otherwise(pl.col('sse.rel.mean'))
                 .alias('sse.rel.mean'),
                 pl
-                .when(pl.col('optimizer') == 'Reference')
+                .when(_is_reference)
                 .then(pl.lit(None))
                 .otherwise(pl.col('rmse.rel.mean'))
                 .alias('rmse.rel.mean'),
             )
             .fill_nan(None)
-            .sort('index')
             .join(convergence_rate, on=index, how='left')
+            .sort(SORT_BY)
         )
 
     @staticmethod
@@ -180,11 +195,11 @@ class Evaluate(evaluate.Command):
         summary = self.summary(data)
         table = self.table(summary)
 
-        data.write_parquet(self.dirs.evaluate / '03.energy.parquet')
-        summary.write_csv(self.dirs.evaluate / '03.energy.summary.csv')
-        table.write_csv(self.dirs.evaluate / '03.energy.table.csv')
-        txt = evaluate.typst_table(table)
-        self.dirs.evaluate.joinpath('03.energy.table.txt').write_text(txt)
+        output = self.dirs.evaluate
+        data.write_parquet(output / '03.energy.parquet')
+        summary.write_csv(output / '03.energy.summary.csv')
+        table.write_csv(output / '03.energy.table.csv')
+        output.joinpath('03.energy.table.txt').write_text(evaluate.typst_table(table))
 
         return table
 

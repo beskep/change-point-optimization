@@ -1,9 +1,9 @@
 cff-version: 1.2.0
 title: "Change-Point Optimization for Building Energy Models"
-version: 1.0.0
+version: 2.0.0
 license: "MIT"
 type: software
-abstract: 'Code for the paper "Quantifying Change-Point Estimation Bias in Building Energy Models: A Monte Carlo Comparison of Optimization Methods'
+abstract: 'Code for the paper "Quantifying Change-Point Estimation Bias in Building Energy Models: A Monte Carlo Comparison of Optimization Methods".'
 message: "If you use this software, please cite it as below."
 authors:
   - given-names: Gwanyong

@@ -1,7 +1,7 @@
 [project]
 name            = "cpm"
-version         = "1.0.0"
-description     = "Change-Point Optimization for Building Energy Models"
+version         = "2.0.0"
+description     = "Change-Point Optimization"
 readme          = "README.md"
 requires-python = ">=3.14"
 authors         = [{ name = "beskep", email = "beskep42@gmail.com" }]

@@ -85,6 +85,8 @@ class Example:
         dataset = cd.Dataset(
             temperature=t,
             baseline=np.ones_like(t),
+            heating=np.zeros_like(t),
+            cooling=np.zeros_like(t),
             energy=data['eui'].to_numpy(),
             expected_baseline=0,
             t_h=0,
@@ -167,6 +169,12 @@ class _OptimizerConfig:
         Grid step of ``GridSearchOptimizer``.
     loss
         Loss function of the TRR optimizers.
+    multi_start
+        Multi-start of TRR(MS).
+    resolution
+        Comma-separated resolutions to run the optimizer on (e.g. ``'mo'``);
+        all resolutions of ``Optimize`` if None. Not passed to the optimizer
+        and not part of the output file names.
 
     Notes
     -----
@@ -179,6 +187,31 @@ class _OptimizerConfig:
     steps: str | None = None  # NOTE: cyclopts cannot parse list[float]
     step: float | None = None
     loss: str | None = None
+    multi_start: int | None = None
+    resolution: str | None = None
+
+    def runs_on(self, resolution: Resolution):
+        """
+        Return whether the optimizer runs on datasets of a resolution.
+
+        Parameters
+        ----------
+        resolution
+            Temporal resolution.
+
+        Returns
+        -------
+        bool
+        """
+        return self.resolution is None or resolution in self.resolution.split(',')
+
+    def _options(self):
+        """Set options except ``resolution``."""
+        return {
+            k: v
+            for k, v in dc.asdict(self).items()
+            if v is not None and k != 'resolution'
+        }
 
     def __call__(self, dataset: cd.Dataset):
         """
@@ -193,7 +226,7 @@ class _OptimizerConfig:
         -------
         cpm.optimizer.BaseOptimizer
         """
-        kwargs = {k: v for k, v in dc.asdict(self).items() if v is not None}
+        kwargs = self._options()
         if 'steps' in kwargs:
             kwargs['steps'] = tuple(float(x) for x in kwargs['steps'].split(','))
 
@@ -201,7 +234,7 @@ class _OptimizerConfig:
 
     def __str__(self):
         """Return the set options joined by ``-``, used in output file names."""
-        return '-'.join(str(x) for x in dc.asdict(self).values() if x is not None)
+        return '-'.join(str(x) for x in self._options().values())
 
 
 @app.command
@@ -339,8 +372,12 @@ class Optimize:
         ------
         None
         """
-        it = itertools.product(
-            range(self.repeat), self.optimizers, self.resolution, self.beta
+        it = (
+            (repeat, optimizer, resolution, beta)
+            for repeat, optimizer, resolution, beta in itertools.product(
+                range(self.repeat), self.optimizers, self.resolution, self.beta
+            )
+            if optimizer.runs_on(resolution)
         )
 
         if self.reverse:
@@ -358,9 +395,12 @@ class Optimize:
     def __call__(self):  # ruff: ignore[undocumented-public-method]
         self.dirs.optimize.mkdir(exist_ok=True)
 
-        total = (
-            len(self.optimizers) * len(self.resolution) * len(self.beta) * self.repeat
+        n_cases = sum(
+            optimizer.runs_on(resolution)
+            for optimizer in self.optimizers
+            for resolution in self.resolution
         )
+        total = n_cases * len(self.beta) * self.repeat
         for _ in tqdm(
             self._iter(),
             total=total,
